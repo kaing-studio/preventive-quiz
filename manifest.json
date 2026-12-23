@@ -1,0 +1,17 @@
+{
+  "name": "预防医学错题集 · 主动回忆自测台",
+  "short_name": "预防医学",
+  "description": "《预防医学》六次阶段测试全量单选/病例主动回忆自测台，配齐核心解析、易混辨析、速记口诀与高频概念/公式对比卡",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f6f4ef",
+  "theme_color": "#2f6b3c",
+  "icons": [
+    {
+      "src": "assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

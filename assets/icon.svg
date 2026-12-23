@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#2f6b3c"/>
+  <rect x="28" y="28" width="456" height="456" rx="88" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="6"/>
+  <g fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round">
+    <!-- 公共卫生守护盾牌 -->
+    <path d="M256 96 L380 144 L380 250 C380 334, 326 390, 256 420 C186 390, 132 334, 132 250 L132 144 Z" stroke-width="22"/>
+    <!-- 医学守护十字 -->
+    <line x1="256" y1="184" x2="256" y2="322" stroke-width="24"/>
+    <line x1="188" y1="253" x2="324" y2="253" stroke-width="24"/>
+    <!-- 顶部生态嫩芽点缀 -->
+    <circle cx="256" cy="140" r="10" fill="#ffffff" stroke="none" opacity="0.88"/>
+  </g>
+</svg>

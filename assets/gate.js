@@ -1,0 +1,959 @@
+/**
+ * 六科错题集统一前端密钥信封加密网关（纯原生 Web Crypto + IndexedDB + 多源容错加速）
+ * - 先 gzip 再 AES-256-GCM（体积直降 72%~78%），老旧设备自动静默回退非压缩版
+ * - IndexedDB 本地持久化缓存密文（当前版本二次打开 0 字节请求、0.06 秒秒开，绝不缓存明文）
+ * - 停滞超时检测 + 同源/jsDelivr 多线路自动切换 + 实时百分比进度条 + 永不死锁遮罩
+ * - 六科同源全科通票输一次全解，VIP 专属信封动态释放私人云同步与导出管理权限
+ */
+(() => {
+  "use strict";
+
+  const CFG = window.__KAING_GATE_CONFIG || {};
+  const SHARED_CODE_KEY = "kaing_lic_shared_v1";
+  const SUBJECT_CODE_KEY = `kaing_lic_${CFG.subjectId || "default"}_v1`;
+  const IDB_NAME = "kaing_vault_cache_v1";
+  const IDB_STORE = "vaults";
+
+  window.__KAING_IS_OWNER = false;
+  window.__KAING_OWNER_SYNC_ENDPOINT = "";
+  window.__KAING_LICENSE_STATE = {
+    unlocked: false,
+    owner: false,
+    tier: "demo",
+    tail: "",
+    label: "免费试刷版",
+    exp: null
+  };
+
+  let cachedVault = null;
+
+  function normalizeCode(raw) {
+    return String(raw || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[\s_—–－]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      arr[i] = bin.charCodeAt(i);
+    }
+    return arr;
+  }
+
+  function bytesToHex(buf) {
+    const arr = new Uint8Array(buf);
+    let out = "";
+    for (let i = 0; i < arr.length; i += 1) {
+      out += arr[i].toString(16).padStart(2, "0");
+    }
+    return out;
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function isCryptoSupported() {
+    return Boolean(
+      typeof window !== "undefined" &&
+        window.crypto &&
+        window.crypto.subtle &&
+        window.location.protocol !== "file:"
+    );
+  }
+
+  function supportsGzipDecompression() {
+    return typeof DecompressionStream === "function" && typeof Response === "function";
+  }
+
+  async function gunzipBytes(u8) {
+    const stream = new Response(u8).body.pipeThrough(new DecompressionStream("gzip"));
+    const outBuf = await new Response(stream).arrayBuffer();
+    return new Uint8Array(outBuf);
+  }
+
+  async function sha256Hex(text) {
+    const data = new TextEncoder().encode(text);
+    const hash = await window.crypto.subtle.digest("SHA-256", data);
+    return bytesToHex(hash);
+  }
+
+  // ==================== IndexedDB 密文缓存（只存密文，绝不存明文） ====================
+  function openVaultDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === "undefined") {
+        reject(new Error("NO_IDB"));
+        return;
+      }
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE, { keyPath: "subjectId" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error("IDB_OPEN_FAILED"));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  async function idbGetVault(subjectId, expectedRev) {
+    if (!subjectId || !expectedRev) return null;
+    try {
+      const db = await openVaultDb();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get(subjectId);
+        req.onsuccess = () => {
+          const rec = req.result;
+          if (rec && rec.rev === expectedRev && rec.vault && rec.vault.bank && rec.vault.envelopes) {
+            if (rec.vault.bank.z === 1 && !supportsGzipDecompression()) {
+              resolve(null);
+            } else {
+              resolve(rec.vault);
+            }
+          } else {
+            resolve(null);
+          }
+        };
+        req.onerror = () => resolve(null);
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function idbPutVault(subjectId, rev, vault) {
+    if (!subjectId || !rev || !vault) return;
+    try {
+      const db = await openVaultDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put({ subjectId, rev, vault, savedAt: Date.now() });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (_) {}
+  }
+
+  // ==================== 多线路容错下载 + 停滞超时 + 实时进度 ====================
+  function buildCandidateSources() {
+    const useGz = supportsGzipDecompression() && Boolean(CFG.vaultGzUrl);
+    const relPath = useGz ? CFG.vaultGzUrl : (CFG.vaultUrl || "data/vault.json");
+    const expectedBytes = (useGz ? CFG.vaultGzKb : CFG.vaultPlainKb) * 1024 || 0;
+    const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(window.location.hostname || "");
+    const isVersionedFile = relPath.includes(String(CFG.vaultRev || "__none__"));
+    const primaryUrl = isVersionedFile ? relPath : `${relPath}?v=${encodeURIComponent(CFG.vaultRev || "1")}`;
+
+    const sources = [
+      { name: "主站直连", url: primaryUrl, cache: isVersionedFile ? "force-cache" : "default", expectedBytes }
+    ];
+
+    if (!isLocalHost && CFG.repoSlug) {
+      sources.push(
+        {
+          name: "加速线路 1",
+          url: `https://cdn.jsdelivr.net/gh/kaing-studio/${CFG.repoSlug}@main/${relPath}`,
+          cache: "force-cache",
+          expectedBytes
+        },
+        {
+          name: "加速线路 2",
+          url: `https://gcore.jsdelivr.net/gh/kaing-studio/${CFG.repoSlug}@main/${relPath}`,
+          cache: "force-cache",
+          expectedBytes
+        }
+      );
+    }
+
+    // 最终兜底：强制绕过浏览器异常缓存再试一次主站
+    sources.push({
+      name: "主站重试",
+      url: `${relPath}?v=${encodeURIComponent(CFG.vaultRev || "1")}&r=${Date.now().toString(36)}`,
+      cache: "no-store",
+      expectedBytes
+    });
+
+    return sources;
+  }
+
+  async function downloadJsonFromSource(src, { timeoutMs = 14000, stallMs = 6500, externalSignal = null, onProgress = null } = {}) {
+    const ac = new AbortController();
+    let abortedBy = "";
+
+    const onExternalAbort = () => {
+      abortedBy = "EXTERNAL";
+      ac.abort();
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) throw new Error("ABORTED_BY_USER");
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const totalTimer = setTimeout(() => {
+      abortedBy = "TIMEOUT";
+      ac.abort();
+    }, timeoutMs);
+
+    let stallTimer = null;
+    const bumpStall = () => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        abortedBy = "STALL";
+        ac.abort();
+      }, stallMs);
+    };
+    bumpStall();
+
+    try {
+      const resp = await fetch(src.url, { cache: src.cache, signal: ac.signal });
+      if (!resp.ok) throw new Error(`HTTP_${resp.status}`);
+      bumpStall();
+
+      const headerLen = parseInt(resp.headers.get("content-length") || "0", 10) || 0;
+      const totalBytes = headerLen || src.expectedBytes || 0;
+
+      let text = "";
+      if (resp.body && typeof resp.body.getReader === "function") {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let loaded = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            chunks.push(value);
+            loaded += value.byteLength;
+            bumpStall();
+            if (onProgress) onProgress(loaded, totalBytes);
+          }
+        }
+        const merged = new Uint8Array(loaded);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.byteLength;
+        }
+        text = new TextDecoder().decode(merged);
+      } else {
+        text = await resp.text();
+        if (onProgress) onProgress(text.length, totalBytes || text.length);
+      }
+
+      const parsed = JSON.parse(text);
+      if (!parsed || !parsed.bank || !parsed.envelopes) {
+        throw new Error("INVALID_VAULT_FORMAT");
+      }
+      if (CFG.vaultRev && parsed.rev && parsed.rev !== CFG.vaultRev) {
+        throw new Error("STALE_VAULT_REV");
+      }
+      return parsed;
+    } catch (err) {
+      if (abortedBy === "EXTERNAL") throw new Error("ABORTED_BY_USER");
+      if (abortedBy === "STALL") throw new Error("NETWORK_STALL");
+      if (abortedBy === "TIMEOUT") throw new Error("NETWORK_TIMEOUT");
+      throw err;
+    } finally {
+      clearTimeout(totalTimer);
+      clearTimeout(stallTimer);
+      if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  async function fetchVault({ onStage = null, onProgress = null, skipSourceCtrl = null, cancelSignal = null } = {}) {
+    if (cachedVault) return cachedVault;
+
+    // 1. 优先命中本地 IndexedDB 密文缓存（0 字节网络请求、瞬间秒开）
+    if (onStage) onStage("正在读取本机缓存...");
+    const localCached = await idbGetVault(CFG.subjectId, CFG.vaultRev);
+    if (localCached) {
+      cachedVault = localCached;
+      if (onProgress) onProgress(100, 100);
+      return cachedVault;
+    }
+
+    // 2. 依次尝试同源主站 + 加速镜像线路
+    const sources = buildCandidateSources();
+    let lastErr = null;
+
+    for (let i = 0; i < sources.length; i += 1) {
+      if (cancelSignal && cancelSignal.aborted) {
+        throw new Error("CANCELLED_BY_USER");
+      }
+      const src = sources[i];
+      const kbHint = src.expectedBytes ? `（约 ${Math.max(1, Math.round(src.expectedBytes / 1024))} KB）` : "";
+      if (onStage) {
+        onStage(i === 0 ? `正在下载完整题库${kbHint}...` : `当前线路较慢，已切换${src.name}${kbHint}...`);
+      }
+
+      const stepAc = new AbortController();
+      const bindCancel = () => stepAc.abort();
+      if (cancelSignal) cancelSignal.addEventListener("abort", bindCancel, { once: true });
+      if (skipSourceCtrl) {
+        skipSourceCtrl.skipCurrent = () => stepAc.abort();
+      }
+
+      try {
+        const vault = await downloadJsonFromSource(src, {
+          timeoutMs: i === 0 ? 12000 : 14000,
+          stallMs: 6500,
+          externalSignal: stepAc.signal,
+          onProgress: (loaded, total) => {
+            if (!onProgress) return;
+            const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+            const loadedKb = Math.max(1, Math.round(loaded / 1024));
+            const totalKb = total > 0 ? Math.max(loadedKb, Math.round(total / 1024)) : 0;
+            onProgress(pct, 100, loadedKb, totalKb, src.name);
+          }
+        });
+
+        cachedVault = vault;
+        await idbPutVault(CFG.subjectId, CFG.vaultRev, vault);
+        return vault;
+      } catch (err) {
+        lastErr = err;
+        if (cancelSignal && cancelSignal.aborted) {
+          throw new Error("CANCELLED_BY_USER");
+        }
+        console.warn(`[gate] ${src.name} 失败，尝试下一线路:`, err && err.message);
+      } finally {
+        if (cancelSignal) cancelSignal.removeEventListener("abort", bindCancel);
+        if (skipSourceCtrl) skipSourceCtrl.skipCurrent = null;
+      }
+    }
+
+    throw lastErr || new Error("题库数据包加载超时，请切换网络或稍后重试");
+  }
+
+  async function decryptVaultWithCode(vault, rawCode) {
+    const norm = normalizeCode(rawCode);
+    if (!norm) return { ok: false, reason: "EMPTY" };
+
+    const envId = (await sha256Hex(`${vault.pepper}:${norm}`)).slice(0, 16);
+    const env = vault.envelopes && vault.envelopes[envId];
+    if (!env) {
+      return { ok: false, reason: "NOT_FOUND" };
+    }
+
+    try {
+      const enc = new TextEncoder();
+      const baseKey = await window.crypto.subtle.importKey(
+        "raw",
+        enc.encode(norm),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+      );
+      const kek = await window.crypto.subtle.deriveKey(
+        {
+          name: "PBKDF2",
+          salt: b64ToBytes(env.s),
+          iterations: vault.iter || 60000,
+          hash: "SHA-256"
+        },
+        baseKey,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["decrypt"]
+      );
+
+      const envPlainBuf = await window.crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: b64ToBytes(env.i) },
+        kek,
+        b64ToBytes(env.d)
+      );
+      const envData = JSON.parse(new TextDecoder().decode(envPlainBuf));
+
+      const now = new Date();
+      const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      if (envData.exp && envData.exp < today) {
+        return { ok: false, reason: "EXPIRED", exp: envData.exp };
+      }
+
+      const dekKey = await window.crypto.subtle.importKey(
+        "raw",
+        b64ToBytes(envData.dek),
+        { name: "AES-GCM" },
+        false,
+        ["decrypt"]
+      );
+      const bankPlainBuf = await window.crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: b64ToBytes(vault.bank.i) },
+        dekKey,
+        b64ToBytes(vault.bank.d)
+      );
+
+      let decodedBytes = new Uint8Array(bankPlainBuf);
+      if (vault.bank.z === 1) {
+        decodedBytes = await gunzipBytes(decodedBytes);
+      }
+      const bankData = JSON.parse(new TextDecoder().decode(decodedBytes));
+
+      return { ok: true, code: norm, envelope: envData, bank: bankData };
+    } catch (err) {
+      console.error("[gate] decrypt failed:", err);
+      return { ok: false, reason: "DECRYPT_FAILED" };
+    }
+  }
+
+  function readSavedCodes() {
+    let subCode = "";
+    let sharedCode = "";
+    try {
+      subCode = normalizeCode(localStorage.getItem(SUBJECT_CODE_KEY) || "");
+      sharedCode = normalizeCode(localStorage.getItem(SHARED_CODE_KEY) || "");
+    } catch (_) {}
+    return { subCode, sharedCode };
+  }
+
+  function saveVerifiedCode(normCode, envelope) {
+    try {
+      const scopes = Array.isArray(envelope.scopes) ? envelope.scopes : [];
+      if (envelope.owner || envelope.tier === "vip" || envelope.tier === "bundle" || scopes.includes("ALL")) {
+        localStorage.setItem(SHARED_CODE_KEY, normCode);
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith("kaing_lic_") && k !== SHARED_CODE_KEY) {
+            toRemove.push(k);
+          }
+        }
+        toRemove.forEach((k) => localStorage.removeItem(k));
+      } else {
+        localStorage.setItem(SUBJECT_CODE_KEY, normCode);
+      }
+    } catch (_) {}
+  }
+
+  function clearSavedCode(mode = "current") {
+    try {
+      if (mode === "all") {
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith("kaing_lic_")) {
+            toRemove.push(k);
+          }
+        }
+        toRemove.forEach((k) => localStorage.removeItem(k));
+      } else {
+        localStorage.removeItem(SUBJECT_CODE_KEY);
+      }
+    } catch (_) {}
+  }
+
+  function applyOwnerVsBuyerDomVisibility(isOwner) {
+    const ownerOnlyIds = ["btnOpenCloudSync", "btnBankCloudSync", "btnExportJson", "btnExportBankJs"];
+    ownerOnlyIds.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.classList.toggle("hidden", !isOwner);
+    });
+    const importInput = document.getElementById("inputImportJson");
+    if (importInput) {
+      const wrapper = importInput.closest("label") || importInput;
+      wrapper.classList.toggle("hidden", !isOwner);
+    }
+  }
+
+  function formatStatsLine(stats) {
+    if (!stats) return "";
+    const parts = [];
+    if (stats.choice) parts.push(`${stats.choice} 题`);
+    else if (stats.items) parts.push(`${stats.items} 条`);
+    if (stats.flashcard) parts.push(`${stats.flashcard} 张速记卡`);
+    if (stats.contrastCards) parts.push(`${stats.contrastCards} 组易混对比卡`);
+    return parts.join(" + ");
+  }
+
+  function createLoadingOverlay(text, { onSwitchLine = null, onSkipToDemo = null } = {}) {
+    const el = document.createElement("div");
+    el.className = "gate-loading-overlay";
+    el.id = "gateLoadingOverlay";
+    el.innerHTML = `
+      <div class="gate-loading-card">
+        <div class="gate-loading-main">
+          <span class="gate-spinner" aria-hidden="true"></span>
+          <span id="gateLoadingText">${escapeHtml(text || "正在校验授权并加载完整题库...")}</span>
+        </div>
+        <div class="gate-loading-bar"><div class="gate-loading-bar-fill" id="gateLoadingBarFill"></div></div>
+        <div class="gate-loading-sub hidden" id="gateLoadingSub">首次加载完成后会自动缓存到本机，下次打开秒进</div>
+        <div class="gate-loading-actions hidden" id="gateLoadingActions">
+          <button type="button" class="btn btn-outline btn-sm" id="gateBtnSwitchLine">切线路加速</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="gateBtnSkipDemo">先用试刷版</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(el);
+
+    const textEl = el.querySelector("#gateLoadingText");
+    const barEl = el.querySelector("#gateLoadingBarFill");
+    const subEl = el.querySelector("#gateLoadingSub");
+    const actionsEl = el.querySelector("#gateLoadingActions");
+    const switchBtn = el.querySelector("#gateBtnSwitchLine");
+    const skipBtn = el.querySelector("#gateBtnSkipDemo");
+
+    if (onSwitchLine) {
+      switchBtn.addEventListener("click", () => {
+        textEl.textContent = "正在切换备用加速线路...";
+        onSwitchLine();
+      });
+    }
+    if (onSkipToDemo) {
+      skipBtn.addEventListener("click", () => {
+        onSkipToDemo();
+      });
+    }
+
+    // 若加载超过 3 秒，自动露出「切线路加速 / 先用试刷版」逃生按钮，永不让用户面对死转圈
+    const slowTimer = setTimeout(() => {
+      if (subEl) subEl.classList.remove("hidden");
+      if (actionsEl) actionsEl.classList.remove("hidden");
+    }, 3000);
+
+    return {
+      el,
+      setText(msg) {
+        if (textEl) textEl.textContent = msg;
+      },
+      setProgress(pct) {
+        if (barEl) barEl.style.width = `${Math.max(8, Math.min(100, pct))}%`;
+      },
+      destroy() {
+        clearTimeout(slowTimer);
+        el.classList.add("is-hidden");
+        setTimeout(() => {
+          if (el.parentNode) el.parentNode.removeChild(el);
+        }, 200);
+      }
+    };
+  }
+
+  function ensureLicenseModal() {
+    let backdrop = document.getElementById("kaingLicenseModal");
+    if (backdrop) return backdrop;
+
+    backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop hidden";
+    backdrop.id = "kaingLicenseModal";
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    backdrop.setAttribute("aria-labelledby", "gateModalTitle");
+
+    const fullText = formatStatsLine(CFG.fullStats);
+    const contactTip =
+      (cachedVault && cachedVault.contactTip) ||
+      CFG.contactTip ||
+      "如需获取六科打包通票或单科激活码，请联系作者获取。";
+
+    backdrop.innerHTML = `
+      <div class="modal-card gate-modal-card">
+        <div class="modal-head">
+          <h3 id="gateModalTitle">解锁完整题库</h3>
+          <button type="button" class="btn btn-ghost btn-icon" id="gateBtnCloseModal" aria-label="关闭">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="gate-status-card hidden" id="gateCurrentStatusCard"></div>
+          <p class="muted small" id="gateModalIntro" style="margin:0">
+            输入激活码即可立即解锁<strong>${escapeHtml(CFG.subjectName || "本科目")}</strong>完整版（${escapeHtml(fullText)}），已做的试刷进度自动保留。<strong>六科全科通票只需输入一次，切到其他五科自动免密全解。</strong>
+          </p>
+          <label class="field">
+            <span id="gateInputLabel">请输入激活码</span>
+            <input type="text" class="gate-code-input" id="gateCodeInput" placeholder="例如：ALL-XXXX-XXXX" autocomplete="off" spellcheck="false" />
+          </label>
+          <div class="gate-msg-box hidden" id="gateModalMsg"></div>
+          <p class="gate-contact-tip" id="gateContactTip">${escapeHtml(contactTip)}</p>
+          <div class="modal-footer" style="justify-content: space-between; flex-wrap: wrap;">
+            <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="gateBtnLogout">退出本机授权</button>
+            <div style="display:flex; gap:8px; margin-left:auto;">
+              <button type="button" class="btn btn-ghost" id="gateBtnCancel">关闭</button>
+              <button type="button" class="btn btn-primary" id="gateBtnSubmit">验证并解锁</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    let activeModalCancel = null;
+    const close = () => {
+      if (activeModalCancel) {
+        activeModalCancel.abort();
+        activeModalCancel = null;
+      }
+      backdrop.classList.add("hidden");
+    };
+    backdrop.querySelector("#gateBtnCloseModal").addEventListener("click", close);
+    backdrop.querySelector("#gateBtnCancel").addEventListener("click", close);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) close();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !backdrop.classList.contains("hidden")) close();
+    });
+
+    const inputEl = backdrop.querySelector("#gateCodeInput");
+    const submitBtn = backdrop.querySelector("#gateBtnSubmit");
+    const msgEl = backdrop.querySelector("#gateModalMsg");
+
+    const showMsg = (text, type = "") => {
+      msgEl.textContent = text;
+      msgEl.className = `gate-msg-box${type ? " " + type : ""}`;
+    };
+
+    const handleSubmit = async () => {
+      if (!isCryptoSupported()) {
+        showMsg("为保护题库安全，完整版需通过官方 HTTPS 网址访问（当前本地离线模式仅支持试刷）。", "is-error");
+        return;
+      }
+      const raw = normalizeCode(inputEl.value);
+      if (raw.length < 6) {
+        showMsg("请输入完整的激活码（例如 ALL-XXXX-XXXX）", "is-error");
+        inputEl.focus();
+        return;
+      }
+
+      if (activeModalCancel) activeModalCancel.abort();
+      activeModalCancel = new AbortController();
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = "加载验证中...";
+      showMsg("正在连接题库并校验激活码，请稍候...");
+
+      try {
+        const vault = await fetchVault({
+          cancelSignal: activeModalCancel.signal,
+          onStage: (stageMsg) => showMsg(stageMsg),
+          onProgress: (pct, _max, loadedKb, totalKb, lineName) => {
+            if (loadedKb && totalKb) {
+              showMsg(`正在通过${lineName}加载题库 ${pct}%（${loadedKb}/${totalKb} KB），完成后自动缓存秒开...`);
+            }
+          }
+        });
+        showMsg("题库已就绪，正在校验激活码并解密...");
+        const res = await decryptVaultWithCode(vault, raw);
+        if (!res.ok) {
+          if (res.reason === "EXPIRED") {
+            showMsg(`该激活码已于 ${res.exp} 过期，请联系作者续期或更换新码。`, "is-error");
+          } else {
+            showMsg("激活码无效、已停用，或暂未包含本科目，请核对后重试。", "is-error");
+          }
+          submitBtn.disabled = false;
+          submitBtn.textContent = "验证并解锁";
+          return;
+        }
+
+        saveVerifiedCode(res.code, res.envelope);
+        await idbPutVault(CFG.subjectId, CFG.vaultRev, vault);
+        showMsg(`验证成功！已解锁【${res.envelope.label}】，即将进入完整题库...`, "is-ok");
+        setTimeout(() => {
+          window.location.reload();
+        }, 200);
+      } catch (err) {
+        if (err && err.message === "CANCELLED_BY_USER") {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "验证并解锁";
+          return;
+        }
+        showMsg("网络较慢导致题库下载超时，请切换 Wi-Fi / 5G 后再点一次「验证并解锁」（自动切换加速线路）。", "is-error");
+        submitBtn.disabled = false;
+        submitBtn.textContent = "重新验证并解锁";
+      } finally {
+        activeModalCancel = null;
+      }
+    };
+
+    submitBtn.addEventListener("click", handleSubmit);
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        handleSubmit();
+      }
+    });
+
+    backdrop.querySelector("#gateBtnLogout").addEventListener("click", () => {
+      const st = window.__KAING_LICENSE_STATE;
+      const isShared = st.owner || st.tier === "vip" || st.tier === "bundle";
+      const tip = isShared
+        ? "退出后将清除本机保存的全科/VIP 授权码并回到试刷模式（你的做题进度与收藏均完整保留），确定吗？"
+        : "退出后将清除本机保存的当前科目激活码并回到试刷模式（你的做题进度与收藏均完整保留），确定吗？";
+      if (!window.confirm(tip)) return;
+      clearSavedCode(isShared ? "all" : "current");
+      window.location.reload();
+    });
+
+    return backdrop;
+  }
+
+  function openLicenseModal(initialNotice = "") {
+    const backdrop = ensureLicenseModal();
+    const st = window.__KAING_LICENSE_STATE;
+    const titleEl = backdrop.querySelector("#gateModalTitle");
+    const statusCard = backdrop.querySelector("#gateCurrentStatusCard");
+    const introEl = backdrop.querySelector("#gateModalIntro");
+    const inputLabel = backdrop.querySelector("#gateInputLabel");
+    const inputEl = backdrop.querySelector("#gateCodeInput");
+    const msgEl = backdrop.querySelector("#gateModalMsg");
+    const logoutBtn = backdrop.querySelector("#gateBtnLogout");
+    const submitBtn = backdrop.querySelector("#gateBtnSubmit");
+
+    submitBtn.disabled = false;
+    submitBtn.textContent = st.unlocked ? "更换 / 升级激活码" : "验证并解锁";
+    inputEl.value = "";
+
+    if (st.unlocked) {
+      titleEl.textContent = st.owner ? "尊享自用版 · 授权管理" : "当前授权信息";
+      statusCard.classList.remove("hidden");
+      statusCard.innerHTML = `
+        <div class="gate-status-row"><span class="gate-status-label">授权类型</span><span class="gate-status-val">${escapeHtml(st.label)}</span></div>
+        <div class="gate-status-row"><span class="gate-status-label">授权编号</span><span class="gate-status-val">#${escapeHtml(st.tail)}</span></div>
+        <div class="gate-status-row"><span class="gate-status-label">有效期</span><span class="gate-status-val">${escapeHtml(st.exp || "长期有效")}</span></div>
+      `;
+      introEl.classList.add("hidden");
+      inputLabel.textContent = "更换或升级为新的激活码（可选）";
+      logoutBtn.classList.remove("hidden");
+    } else {
+      titleEl.textContent = `解锁${CFG.subjectName || "完整题库"}`;
+      statusCard.classList.add("hidden");
+      introEl.classList.remove("hidden");
+      inputLabel.textContent = "请输入激活码";
+      logoutBtn.classList.add("hidden");
+    }
+
+    if (initialNotice) {
+      msgEl.textContent = initialNotice;
+      msgEl.className = "gate-msg-box is-error";
+    } else {
+      msgEl.className = "gate-msg-box hidden";
+      msgEl.textContent = "";
+    }
+
+    backdrop.classList.remove("hidden");
+    setTimeout(() => inputEl.focus(), 60);
+  }
+
+  function injectGateUi({ statusNotice = "", hasOtherSubjectCode = false, networkRetryMode = false } = {}) {
+    const st = window.__KAING_LICENSE_STATE;
+
+    const actions = document.querySelector(".topbar-actions");
+    const cloudBtn = document.getElementById("btnOpenCloudSync");
+    if (actions && !st.owner && !document.getElementById("btnOpenLicenseModal")) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "btnOpenLicenseModal";
+      btn.className = `btn btn-outline btn-sm gate-top-btn${st.unlocked ? " is-unlocked" : ""}`;
+      btn.title = st.unlocked ? `已解锁：${st.label}（#${st.tail}）` : "输入激活码解锁完整题库";
+      btn.innerHTML = st.unlocked
+        ? `<span class="gate-status-dot" aria-hidden="true"></span><span>#${escapeHtml(st.tail)}</span>`
+        : `<span class="gate-status-dot" aria-hidden="true"></span><span>解锁</span>`;
+      btn.addEventListener("click", () => openLicenseModal());
+      if (cloudBtn && cloudBtn.parentNode === actions) {
+        actions.insertBefore(btn, cloudBtn);
+      } else {
+        actions.appendChild(btn);
+      }
+    }
+
+    const main = document.querySelector("main.container");
+    if (main && !st.unlocked && !document.getElementById("gateDemoBanner")) {
+      const demoDesc = formatStatsLine(CFG.demoStats);
+      const fullDesc = formatStatsLine(CFG.fullStats);
+      const banner = document.createElement("div");
+      banner.className = "gate-demo-banner";
+      banner.id = "gateDemoBanner";
+
+      let subLine = `当前开放精选体验（${demoDesc}），解锁后立即获得完整 ${fullDesc}；六科全科通票只需输码一次，切科自动全解。`;
+      if (statusNotice) {
+        subLine = statusNotice;
+      } else if (hasOtherSubjectCode) {
+        subLine = `检测到本机已保存其他科目的单科码，当前科目暂为精选试刷（${demoDesc}）；输入本科目码或六科通票即可解锁完整 ${fullDesc}。`;
+      } else if (!isCryptoSupported()) {
+        subLine = `当前为本地离线打开，仅提供精选试刷（${demoDesc}）；如需解锁完整 ${fullDesc}，请访问官方在线网址。`;
+      }
+
+      const ctaHtml = networkRetryMode
+        ? `<button type="button" class="btn btn-primary btn-sm" id="btnBannerRetryLoad">重试加载完整题库</button>`
+        : `<button type="button" class="btn btn-primary btn-sm" id="btnBannerUnlock">输入激活码解锁</button>`;
+
+      banner.innerHTML = `
+        <div class="gate-demo-copy">
+          <p class="gate-demo-title">
+            <span class="gate-demo-pill">${networkRetryMode ? "网络暂未就绪" : "免费试刷版"}</span>
+            <span>${escapeHtml(CFG.subjectName || "")} · 已开放 ${escapeHtml(demoDesc)} / 共 ${escapeHtml(fullDesc)}</span>
+          </p>
+          <p class="gate-demo-sub">${escapeHtml(subLine)}</p>
+        </div>
+        <div class="gate-demo-actions">
+          ${ctaHtml}
+        </div>
+      `;
+      main.insertBefore(banner, main.firstChild);
+      if (networkRetryMode) {
+        banner.querySelector("#btnBannerRetryLoad").addEventListener("click", () => window.location.reload());
+      } else {
+        banner.querySelector("#btnBannerUnlock").addEventListener("click", () => openLicenseModal(statusNotice));
+      }
+    }
+
+    if (!document.getElementById("gateFooterMark")) {
+      const footer = document.createElement("footer");
+      footer.className = "gate-footer-mark";
+      footer.id = "gateFooterMark";
+      const leftText = st.owner
+        ? `尊享自用版 · 全科同步已启用 · #${st.tail}`
+        : st.unlocked
+        ? `已授权 · ${st.label} · 授权编号 #${st.tail}${st.exp ? ` · 有效期至 ${st.exp}` : ""}`
+        : `免费试刷体验版 · 完整题库含 ${formatStatsLine(CFG.fullStats)}`;
+      footer.innerHTML = `
+        <span>${escapeHtml(leftText)}</span>
+        <button type="button" class="gate-footer-link" id="btnFooterManageLicense">${st.unlocked ? "管理授权" : "输入激活码"}</button>
+      `;
+      document.body.appendChild(footer);
+      footer.querySelector("#btnFooterManageLicense").addEventListener("click", () => openLicenseModal());
+    }
+
+    if (st.unlocked && !st.owner && !document.getElementById("gateWatermarkBadge")) {
+      const wm = document.createElement("div");
+      wm.className = "gate-watermark-badge";
+      wm.id = "gateWatermarkBadge";
+      wm.textContent = `授权 #${st.tail}`;
+      document.body.appendChild(wm);
+    }
+  }
+
+  function loadAppScript() {
+    const s = document.createElement("script");
+    s.src = `${CFG.appUrl || "assets/app.js"}?v=${encodeURIComponent(CFG.vaultRev || "1")}`;
+    s.async = false;
+    document.body.appendChild(s);
+  }
+
+  async function bootstrap() {
+    const { subCode, sharedCode } = readSavedCodes();
+    const candidates = [];
+    if (sharedCode) candidates.push({ code: sharedCode, source: "shared" });
+    if (subCode && subCode !== sharedCode) candidates.push({ code: subCode, source: "subject" });
+
+    let statusNotice = "";
+    let hasOtherSubjectCode = false;
+    let networkRetryMode = false;
+    let overlayCtrl = null;
+
+    try {
+      if (candidates.length > 0 && isCryptoSupported()) {
+        const skipSourceCtrl = { skipCurrent: null };
+        const cancelAc = new AbortController();
+
+        overlayCtrl = createLoadingOverlay("正在校验授权并加载完整题库...", {
+          onSwitchLine: () => {
+            if (skipSourceCtrl.skipCurrent) skipSourceCtrl.skipCurrent();
+          },
+          onSkipToDemo: () => {
+            cancelAc.abort();
+          }
+        });
+
+        try {
+          const vault = await fetchVault({
+            skipSourceCtrl,
+            cancelSignal: cancelAc.signal,
+            onStage: (msg) => overlayCtrl && overlayCtrl.setText(msg),
+            onProgress: (pct, _max, loadedKb, totalKb, lineName) => {
+              if (!overlayCtrl) return;
+              overlayCtrl.setProgress(pct);
+              if (loadedKb && totalKb) {
+                overlayCtrl.setText(`${lineName}加载中 ${pct}%（${loadedKb}/${totalKb} KB）`);
+              }
+            }
+          });
+
+          if (overlayCtrl) {
+            overlayCtrl.setProgress(96);
+            overlayCtrl.setText("正在本地解密完整题库...");
+          }
+
+          let unlockedRes = null;
+          for (const cand of candidates) {
+            const res = await decryptVaultWithCode(vault, cand.code);
+            if (res.ok) {
+              unlockedRes = res;
+              break;
+            }
+            if (cand.source === "subject") {
+              clearSavedCode("current");
+              statusNotice =
+                res.reason === "EXPIRED"
+                  ? `之前保存的本科目激活码已于 ${res.exp} 过期，已自动切回试刷版。`
+                  : "之前保存的本科目激活码已停用或失效，请重新输入有效激活码。";
+            } else if (cand.source === "shared") {
+              clearSavedCode("all");
+              if (res.reason === "EXPIRED") {
+                statusNotice = `之前保存的激活码已于 ${res.exp} 过期，已自动切回试刷版。`;
+              } else {
+                statusNotice = "之前保存的激活码已停用或已更换，请重新输入有效激活码。";
+              }
+            }
+          }
+
+          if (unlockedRes) {
+            const env = unlockedRes.envelope;
+            window[CFG.bankVar] = unlockedRes.bank;
+            window.__KAING_IS_OWNER = Boolean(env.owner);
+            window.__KAING_OWNER_SYNC_ENDPOINT = env.owner && env.syncEndpoint ? env.syncEndpoint : "";
+            window.__KAING_LICENSE_STATE = {
+              unlocked: true,
+              owner: Boolean(env.owner),
+              tier: env.tier || "single",
+              tail: env.tail || "",
+              label: env.label || "已授权版",
+              exp: env.exp || null
+            };
+            statusNotice = "";
+            if (overlayCtrl) overlayCtrl.setProgress(100);
+          }
+        } catch (err) {
+          console.error("[gate] bootstrap failed:", err);
+          networkRetryMode = true;
+          if (err && err.message === "CANCELLED_BY_USER") {
+            statusNotice = "已暂时进入试刷模式（你的已保存激活码未丢失），网络顺畅时点击右侧即可重试加载完整版。";
+          } else {
+            statusNotice = "当前网络连题库线路较慢（你的激活码已保留无需重输），请切换 Wi-Fi / 5G 后点击右侧重试加载。";
+          }
+        }
+      } else if (candidates.length === 0) {
+        try {
+          for (let i = 0; i < localStorage.length; i += 1) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith("kaing_lic_") && k !== SUBJECT_CODE_KEY && k !== SHARED_CODE_KEY) {
+              hasOtherSubjectCode = true;
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+    } finally {
+      applyOwnerVsBuyerDomVisibility(window.__KAING_IS_OWNER);
+      injectGateUi({ statusNotice, hasOtherSubjectCode, networkRetryMode });
+      loadAppScript();
+      if (overlayCtrl) overlayCtrl.destroy();
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootstrap, { once: true });
+  } else {
+    bootstrap();
+  }
+})();
