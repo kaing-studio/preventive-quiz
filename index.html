@@ -11,8 +11,8 @@
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
   <link rel="apple-touch-icon" href="assets/icon.svg" />
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="assets/styles.css?v=mxzrmheg" />
-  <link rel="stylesheet" href="assets/gate.css?v=mxzrmheg" />
+  <link rel="stylesheet" href="assets/styles.css?v=mxzszy5a" />
+  <link rel="stylesheet" href="assets/gate.css?v=mxzszy5a" />
 </head>
 <body>
   <header class="topbar">
@@ -60,6 +60,7 @@
   <main class="container">
     <!-- ==================== 视图 1：总览 ==================== -->
     <section id="view-dashboard" class="view active">
+      <div id="dashboardResumeWrap" class="hidden"></div>
       <div class="hero-strip">
         <div>
           <p class="eyebrow">PREVENTIVE MEDICINE MASTERY DESK</p>
@@ -128,6 +129,7 @@
 
     <!-- ==================== 视图 2：选择题自测 ==================== -->
     <section id="view-quiz" class="view">
+      <div id="quizResumeWrap" class="hidden"></div>
       <!-- 配置栏 -->
       <div class="panel quiz-setup" id="quizSetupPanel">
         <div class="section-head compact">
@@ -175,6 +177,36 @@
           </label>
         </div>
 
+        <div class="exam-mode-row">
+          <div class="exam-mode-left">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="quizExamMode" />
+              <span><strong>开启限时模拟考模式</strong>（交卷统一判分 · 含答题卡与存疑标记）</span>
+            </label>
+            <label class="exam-duration-wrap hidden" id="examDurationWrap">
+              <span>考试时长</span>
+              <select id="quizExamMinutes">
+                <option value="20">20 分钟</option>
+                <option value="30">30 分钟</option>
+                <option value="45" selected>45 分钟（50题推荐）</option>
+                <option value="60">60 分钟</option>
+              </select>
+            </label>
+          </div>
+          <span class="muted small">手机端切后台自动断点保存，不怕刷新丢进度</span>
+        </div>
+
+        <div class="quick-packs-bar" id="quizQuickPacks">
+          <span class="quick-packs-label">快捷刷卷：</span>
+          <button type="button" class="pack-chip is-hot" data-pack="repeat">★ 高频复考 (53)</button>
+          <button type="button" class="pack-chip" data-pack="流行病阶段测试">测试一 · 流行病 (50)</button>
+          <button type="button" class="pack-chip" data-pack="阶段测试二">测试二 · 环境地方病 (50)</button>
+          <button type="button" class="pack-chip" data-pack="阶段测试三">测试三 · 营养食品 (50)</button>
+          <button type="button" class="pack-chip" data-pack="阶段测试四">测试四 · 促健职卫 (50)</button>
+          <button type="button" class="pack-chip" data-pack="阶段测试五">测试五 · 慢病医保 (50)</button>
+          <button type="button" class="pack-chip" data-pack="阶段测试六">测试六 · 综合复习 (50)</button>
+        </div>
+
         <div class="setup-footer">
           <label class="checkbox-inline">
             <input type="checkbox" id="quizShuffleOptions" checked />
@@ -197,10 +229,13 @@
             <span class="status-dot-label" id="quizMasteryBadge">未测</span>
           </div>
           <div class="arena-actions">
+            <span class="exam-timer-pill hidden" id="examTimerPill" title="模拟考剩余时间">⏱ 45:00</span>
+            <button type="button" class="btn btn-outline btn-sm btn-flag hidden" id="btnFlagQuestion" title="标记存疑，交卷前重点复查">🚩 存疑</button>
             <button type="button" class="btn btn-outline btn-sm btn-star" id="btnToggleStar" title="收藏本题以便重点复习（快捷键 S）">
               <span class="star-icon" aria-hidden="true">☆</span>
               <span class="star-text">收藏</span>
             </button>
+            <button type="button" class="btn btn-primary btn-sm hidden" id="btnSubmitExamNow">交卷判分</button>
             <button class="btn btn-ghost btn-sm" id="btnQuitQuiz">结束本次自测</button>
           </div>
         </div>
@@ -228,6 +263,9 @@
           <!-- 解析区 -->
           <div class="explanation-box hidden" id="quizExplanation">
             <div class="result-banner" id="quizResultBanner"></div>
+            <div class="caution-callout hidden" id="expCautionWrap">
+              <strong>⚠ 原卷瑕疵提示：</strong><span id="expCautionText"></span>
+            </div>
 
             <div class="exp-block">
               <div class="exp-label">核心考点与解析</div>
@@ -251,6 +289,18 @@
             </div>
           </div>
         </article>
+
+        <!-- 模拟考 1~50 迷你答题卡 -->
+        <div class="exam-sheet-panel hidden" id="examSheetPanel">
+          <div class="exam-sheet-head">
+            <strong style="font-size:0.88rem">模拟考答题卡（点击题号自由跳转）</strong>
+            <div class="exam-sheet-legend">
+              <span id="examAnsweredStat">已答 0 / 0</span>
+              <span>· 橙点=存疑</span>
+            </div>
+          </div>
+          <div class="exam-sheet-grid" id="examSheetGrid"></div>
+        </div>
       </div>
 
       <!-- 交卷报告 -->
@@ -264,6 +314,7 @@
           <div class="score-ring" id="summaryScoreRing">0%</div>
         </div>
         <div class="summary-stats" id="summaryStats"></div>
+        <div class="summary-chapter-diag hidden" id="summaryChapterDiag"></div>
         <div class="summary-actions">
           <button class="btn btn-primary hidden" id="btnRetryWrong">只重做本次错题</button>
           <button class="btn btn-outline" id="btnBackToQuizSetup">重新配置抽题</button>
@@ -296,7 +347,10 @@
             <button type="button" class="seg-btn" data-cc-mode="sheet">考前总览表</button>
           </div>
         </div>
-        <div class="muted small" id="ccCounter">0 / 0</div>
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <div class="muted small" id="ccCounter">0 / 0</div>
+          <button type="button" class="btn btn-outline btn-sm" id="btnPrintContrast" title="自动切换考前总览表并唤起洁净 A4 打印 / 存 PDF">🖨 考前 A4 打印</button>
+        </div>
       </div>
 
       <!-- 翻转抽测舞台 -->
@@ -364,6 +418,10 @@
       </div>
 
       <!-- 考前平铺总览表 -->
+      <div class="print-sheet-header">
+        <h2>预防医学 · 高频易混概念与公式考前速查总览（20 组）</h2>
+        <p>覆盖流行病学、健康促进、环境卫生、地方病、营养与食品安全、职业卫生与卫生管理核心考点</p>
+      </div>
       <div class="contrast-sheet-list hidden" id="ccSheetList"></div>
 
       <div class="empty-state hidden" id="ccEmpty">
@@ -552,8 +610,8 @@
   <!-- 轻提示 Toast -->
   <div class="toast hidden" id="toast"></div>
 
-  <script src="data/bank.demo.js?v=mxzrmheg"></script>
-  <script>window.__KAING_GATE_CONFIG = {"subjectId":"preventive","subjectName":"预防医学错题集","repoSlug":"preventive-quiz","bankVar":"PREVENTIVE_BANK","vaultUrl":"data/vault.json","vaultGzUrl":"data/vault.gz.mxzrmheg.json","vaultPlainKb":449,"vaultGzKb":146.4,"appUrl":"assets/app.js","vaultRev":"mxzrmheg","demoStats":{"items":15,"choice":15,"flashcard":0,"contrastCards":3},"fullStats":{"items":242,"choice":242,"flashcard":0,"contrastCards":20},"contactTip":"如需获取「六科打包通票」或单科激活码，请联系 VX:k15779829635——Kaing-STUDIO（六科同站输入一次即可全科自动解锁）。"};</script>
-  <script src="assets/gate.js?v=mxzrmheg"></script>
+  <script src="data/bank.demo.js?v=mxzszy5a"></script>
+  <script>window.__KAING_GATE_CONFIG = {"subjectId":"preventive","subjectName":"预防医学错题集","repoSlug":"preventive-quiz","bankVar":"PREVENTIVE_BANK","vaultUrl":"data/vault.json","vaultGzUrl":"data/vault.gz.mxzszy5a.json","vaultGzLatestUrl":"data/vault.gz.json","vaultPlainKb":450.4,"vaultGzKb":147,"appUrl":"assets/app.js","vaultRev":"mxzszy5a","demoStats":{"items":15,"choice":15,"flashcard":0,"contrastCards":3},"fullStats":{"items":242,"choice":242,"flashcard":0,"contrastCards":20},"contactTip":"如需获取「六科打包通票」或单科激活码，请联系 VX:k15779829635——Kaing-STUDIO（六科同站输入一次即可全科自动解锁）。"};</script>
+  <script src="assets/gate.js?v=mxzszy5a"></script>
 </body>
 </html>

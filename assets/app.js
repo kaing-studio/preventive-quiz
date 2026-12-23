@@ -9,7 +9,7 @@
   const FAVORITES_META_ID = "__meta_favorites__";
   const FAVORITE_ITEM_PREFIX = "__fav__:";
 
-  const BASE_BANK = window.PREVENTIVE_BANK || {
+  const BASE_BANK = (() => { const _b = window.PREVENTIVE_BANK; try { delete window.PREVENTIVE_BANK; } catch (_) {} return _b; })() || {
     version: "1.0.0",
     chapters: [
       "一、预防医学绪论、健康促进与临床预防服务",
@@ -598,9 +598,245 @@
     });
   }
 
-  // ==================== 视图 2：选择题自测 ====================
+  // ==================== 视图 2：选择题自测（含断点续刷 + 限时模拟考） ====================
   const LETTERS = ["A", "B", "C", "D", "E", "F"];
+  const SESSION_STORAGE_KEY = STORAGE_KEY + "_session";
   let quizSession = null;
+  let examTimerId = null;
+
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function stopExamTimer() {
+    if (examTimerId) {
+      clearInterval(examTimerId);
+      examTimerId = null;
+    }
+  }
+
+  function updateExamTimerUi() {
+    const pill = document.getElementById("examTimerPill");
+    if (!pill) return;
+    if (!quizSession || quizSession.mode !== "exam") {
+      pill.classList.add("hidden");
+      return;
+    }
+    pill.classList.remove("hidden");
+    pill.textContent = `⏱ ${formatMMSS(quizSession.remainingSec)}`;
+    pill.classList.toggle("is-urgent", quizSession.remainingSec <= 300);
+  }
+
+  function startExamTimer() {
+    stopExamTimer();
+    if (!quizSession || quizSession.mode !== "exam") return;
+    updateExamTimerUi();
+    examTimerId = setInterval(() => {
+      if (!quizSession || quizSession.mode !== "exam" || quizSession.finished) {
+        stopExamTimer();
+        return;
+      }
+      quizSession.remainingSec = Math.max(0, (quizSession.remainingSec || 0) - 1);
+      updateExamTimerUi();
+      if (quizSession.remainingSec % 5 === 0) persistQuizSession();
+      if (quizSession.remainingSec <= 0) {
+        stopExamTimer();
+        showToast("模拟考倒计时结束，已自动交卷判分！");
+        gradeAndSubmitExam({ force: true });
+      }
+    }, 1000);
+  }
+
+  function persistQuizSession() {
+    try {
+      if (!quizSession || quizSession.finished || !Array.isArray(quizSession.questions) || quizSession.questions.length === 0) {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        return;
+      }
+      const snap = {
+        v: 1,
+        savedAt: Date.now(),
+        mode: quizSession.mode || "practice",
+        label: quizSession.label || "",
+        index: quizSession.index || 0,
+        remainingSec: quizSession.remainingSec || 0,
+        totalSec: quizSession.totalSec || 0,
+        questions: quizSession.questions.map((qs) => ({
+          id: qs.item.id,
+          optKeys: qs.renderedOptions.map((o) => o.origKey),
+          selectedOrigKeys: qs.selectedOrigKeys || [],
+          submitted: Boolean(qs.submitted),
+          isCorrect: Boolean(qs.isCorrect),
+          flagged: Boolean(qs.flagged)
+        }))
+      };
+      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(snap));
+    } catch (_) {}
+  }
+
+  function clearSavedQuizSession() {
+    try {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch (_) {}
+    renderResumeBanners();
+  }
+
+  function loadSavedQuizSession() {
+    try {
+      const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      const snap = JSON.parse(raw);
+      if (!snap || !Array.isArray(snap.questions) || snap.questions.length === 0) return null;
+      const itemMap = new Map(getAllItems(true).map((it) => [it.id, it]));
+      const rebuilt = [];
+      for (const qSnap of snap.questions) {
+        const item = itemMap.get(qSnap.id);
+        if (!item) continue;
+        const optMap = new Map((item.options || []).map((o) => [o.key, o]));
+        let orderedOpts = (qSnap.optKeys || []).map((k) => optMap.get(k)).filter(Boolean);
+        if (orderedOpts.length !== (item.options || []).length) orderedOpts = (item.options || []).slice();
+        rebuilt.push({
+          item,
+          renderedOptions: orderedOpts.map((o, idx) => ({
+            displayKey: LETTERS[idx] || o.key,
+            origKey: o.key,
+            text: o.text
+          })),
+          selectedOrigKeys: Array.isArray(qSnap.selectedOrigKeys) ? qSnap.selectedOrigKeys : [],
+          submitted: Boolean(qSnap.submitted),
+          isCorrect: Boolean(qSnap.isCorrect),
+          flagged: Boolean(qSnap.flagged)
+        });
+      }
+      if (rebuilt.length === 0) return null;
+      return {
+        mode: snap.mode === "exam" ? "exam" : "practice",
+        label: snap.label || "",
+        index: Math.max(0, Math.min(rebuilt.length - 1, Number(snap.index) || 0)),
+        remainingSec: Number(snap.remainingSec) || 0,
+        totalSec: Number(snap.totalSec) || 0,
+        savedAt: snap.savedAt || Date.now(),
+        finished: false,
+        questions: rebuilt
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function renderResumeBanners() {
+    const wraps = [document.getElementById("dashboardResumeWrap"), document.getElementById("quizResumeWrap")].filter(Boolean);
+    const snap = loadSavedQuizSession();
+    const isArenaActive = Boolean(quizSession && !quizSession.finished && !document.getElementById("quizArena").classList.contains("hidden"));
+    if (!snap || isArenaActive) {
+      wraps.forEach((w) => {
+        w.classList.add("hidden");
+        w.innerHTML = "";
+      });
+      return;
+    }
+
+    const doneCount = snap.mode === "exam"
+      ? snap.questions.filter((q) => q.selectedOrigKeys.length > 0).length
+      : snap.questions.filter((q) => q.submitted).length;
+    const modeTag = snap.mode === "exam"
+      ? `限时模拟考（剩余 ${formatMMSS(snap.remainingSec)}）`
+      : (snap.label || "自测队列");
+    const html = `
+      <div class="resume-banner">
+        <div class="resume-banner-copy">
+          <div class="resume-banner-title">发现上次未完成的${escapeHtml(modeTag)}（已答 ${doneCount} / ${snap.questions.length} 题）</div>
+          <p class="resume-banner-sub">已自动为你断点保存，切微信或刷新页面都不怕丢题。</p>
+        </div>
+        <div class="resume-banner-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-resume-act="go">继续上次进度 →</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-resume-act="drop">放弃</button>
+        </div>
+      </div>
+    `;
+    wraps.forEach((w) => {
+      w.classList.remove("hidden");
+      w.innerHTML = html;
+      w.querySelector('[data-resume-act="go"]').addEventListener("click", () => {
+        const latest = loadSavedQuizSession();
+        if (!latest) return renderResumeBanners();
+        quizSession = latest;
+        switchView("quiz");
+        document.getElementById("quizSetupPanel").classList.add("hidden");
+        document.getElementById("quizSummary").classList.add("hidden");
+        document.getElementById("quizArena").classList.remove("hidden");
+        if (quizSession.mode === "exam") startExamTimer();
+        renderResumeBanners();
+        renderCurrentQuestion();
+        showToast("已恢复上次未完成的答题队列！");
+      });
+      w.querySelector('[data-resume-act="drop"]').addEventListener("click", () => {
+        clearSavedQuizSession();
+        showToast("已清除上次断点记录");
+      });
+    });
+  }
+
+  function renderExamSheet() {
+    const panel = document.getElementById("examSheetPanel");
+    const grid = document.getElementById("examSheetGrid");
+    const stat = document.getElementById("examAnsweredStat");
+    if (!panel || !grid) return;
+    if (!quizSession || quizSession.mode !== "exam") {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    const answered = quizSession.questions.filter((q) => q.selectedOrigKeys.length > 0).length;
+    const flagged = quizSession.questions.filter((q) => q.flagged).length;
+    if (stat) {
+      stat.textContent = `已答 ${answered} / ${quizSession.questions.length}${flagged > 0 ? ` · 存疑 ${flagged}` : ""}`;
+    }
+    grid.innerHTML = quizSession.questions
+      .map((qs, i) => {
+        const cls = [
+          "sheet-cell",
+          qs.selectedOrigKeys.length > 0 ? "is-answered" : "",
+          i === quizSession.index ? "is-current" : "",
+          qs.flagged ? "is-flagged" : ""
+        ].filter(Boolean).join(" ");
+        return `<button type="button" class="${cls}" data-sheet-idx="${i}">${i + 1}</button>`;
+      })
+      .join("");
+    grid.querySelectorAll("[data-sheet-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = parseInt(btn.dataset.sheetIdx, 10);
+        if (!Number.isNaN(target) && quizSession) {
+          quizSession.index = target;
+          persistQuizSession();
+          renderCurrentQuestion();
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+      });
+    });
+  }
+
+  function gradeAndSubmitExam({ force = false } = {}) {
+    if (!quizSession || quizSession.mode !== "exam") return;
+    const unanswered = quizSession.questions.filter((q) => q.selectedOrigKeys.length === 0).length;
+    if (!force && unanswered > 0) {
+      if (!confirm(`当前还有 ${unanswered} 道题未作答，确定现在交卷统一判分吗？`)) return;
+    }
+    stopExamTimer();
+    quizSession.questions.forEach((qs) => {
+      const correctSorted = (qs.item.answer || []).slice().sort().join(",");
+      const selectedSorted = (qs.selectedOrigKeys || []).slice().sort().join(",");
+      qs.isCorrect = qs.selectedOrigKeys.length > 0 && correctSorted === selectedSorted;
+      qs.submitted = true;
+      recordOutcome(qs.item.id, qs.isCorrect ? "correct" : "wrong");
+    });
+    quizSession.finished = true;
+    clearSavedQuizSession();
+    showQuizSummary();
+  }
 
   function getFilteredQuizChoices() {
     const scope = document.getElementById("quizScope").value;
@@ -649,7 +885,7 @@
     document.getElementById("btnStartQuiz").disabled = matched.length === 0;
   }
 
-  function startQuizSession(customItems = null) {
+  function startQuizSession(customItems = null, options = {}) {
     let pool = customItems ? customItems.slice() : getFilteredQuizChoices();
     if (!customItems) {
       const limit = parseInt(document.getElementById("quizLimit").value, 10) || 10;
@@ -661,8 +897,18 @@
     }
 
     const doShuffleOpts = document.getElementById("quizShuffleOptions").checked;
+    const examCheckbox = document.getElementById("quizExamMode");
+    const isExam = options.mode ? options.mode === "exam" : Boolean(examCheckbox && examCheckbox.checked);
+    const examMins = parseInt((document.getElementById("quizExamMinutes") && document.getElementById("quizExamMinutes").value) || "45", 10) || 45;
+    const totalSec = examMins * 60;
 
+    stopExamTimer();
     quizSession = {
+      mode: isExam ? "exam" : "practice",
+      label: options.label || "",
+      totalSec: isExam ? totalSec : 0,
+      remainingSec: isExam ? totalSec : 0,
+      finished: false,
       questions: pool.map((q) => {
         const opts = doShuffleOpts ? shuffle(q.options) : q.options.slice();
         return {
@@ -674,7 +920,8 @@
           })),
           selectedOrigKeys: [],
           submitted: false,
-          isCorrect: false
+          isCorrect: false,
+          flagged: false
         };
       }),
       index: 0
@@ -683,6 +930,10 @@
     document.getElementById("quizSetupPanel").classList.add("hidden");
     document.getElementById("quizSummary").classList.add("hidden");
     document.getElementById("quizArena").classList.remove("hidden");
+    persistQuizSession();
+    renderResumeBanners();
+    if (isExam) startExamTimer();
+    else updateExamTimerUi();
     renderCurrentQuestion();
   }
 
@@ -692,6 +943,7 @@
     const q = qState.item;
     const prog = getProgress(q.id);
     const total = quizSession.questions.length;
+    const isExam = quizSession.mode === "exam";
     const isMulti = q.subtype === "multiple" || (q.answer && q.answer.length > 1);
 
     document.getElementById("quizIndexBadge").textContent = `第 ${quizSession.index + 1} / ${total} 题`;
@@ -705,8 +957,22 @@
     if (qCard) qCard.classList.toggle("is-multi-card", isMulti);
 
     const masteryEl = document.getElementById("quizMasteryBadge");
-    masteryEl.textContent = `${statusLabel(prog.status)}${prog.wrongCount ? ` · 错${prog.wrongCount}次` : ""}`;
-    masteryEl.className = `status-dot-label status-${prog.status}`;
+    masteryEl.textContent = isExam
+      ? "模拟考模式"
+      : `${statusLabel(prog.status)}${prog.wrongCount ? ` · 错${prog.wrongCount}次` : ""}`;
+    masteryEl.className = isExam ? "pill pill-muted" : `status-dot-label status-${prog.status}`;
+
+    const flagBtn = document.getElementById("btnFlagQuestion");
+    const submitExamBtn = document.getElementById("btnSubmitExamNow");
+    const quitBtn = document.getElementById("btnQuitQuiz");
+    if (flagBtn) {
+      flagBtn.classList.toggle("hidden", !isExam);
+      flagBtn.classList.toggle("is-flagged", Boolean(qState.flagged));
+      flagBtn.textContent = qState.flagged ? "🚩 已标存疑" : "🚩 存疑";
+    }
+    if (submitExamBtn) submitExamBtn.classList.toggle("hidden", !isExam);
+    if (quitBtn) quitBtn.textContent = isExam ? "退出模考" : "结束本次自测";
+    updateExamTimerUi();
 
     const starBtn = document.getElementById("btnToggleStar");
     if (starBtn) {
@@ -721,14 +987,18 @@
       prevBtn.disabled = quizSession.index <= 0;
     }
 
-    const pct = ((quizSession.index + (qState.submitted ? 1 : 0)) / total) * 100;
+    const doneForBar = isExam
+      ? quizSession.questions.filter((qs) => qs.selectedOrigKeys.length > 0).length
+      : (quizSession.index + (qState.submitted ? 1 : 0));
+    const pct = (doneForBar / total) * 100;
     document.getElementById("quizProgressFill").style.width = `${pct}%`;
 
     // 提交前隐藏考点标签防泄题
     const tagsEl = document.getElementById("quizTags");
-    tagsEl.classList.toggle("hidden", !qState.submitted);
-    tagsEl.innerHTML = qState.submitted
+    tagsEl.classList.toggle("hidden", isExam || !qState.submitted);
+    tagsEl.innerHTML = (!isExam && qState.submitted)
       ? [
+          ...(q.caution ? [`<span class="pill pill-caution">⚠ 原卷瑕疵</span>`] : []),
           ...(q.source ? [`<span class="tag-chip">${escapeHtml(q.source)}</span>`] : []),
           ...(q.tags || []).map((t) => `<span class="tag-chip"># ${escapeHtml(t)}</span>`)
         ].join("")
@@ -807,7 +1077,12 @@
     const nextBtn = document.getElementById("btnNextQuestion");
     const expBox = document.getElementById("quizExplanation");
 
-    if (!qState.submitted) {
+    if (isExam) {
+      submitBtn.classList.add("hidden");
+      nextBtn.classList.remove("hidden");
+      nextBtn.textContent = quizSession.index === total - 1 ? "完成并交卷判分 →" : "下一题 →";
+      expBox.classList.add("hidden");
+    } else if (!qState.submitted) {
       submitBtn.classList.remove("hidden");
       submitBtn.disabled = qState.selectedOrigKeys.length === 0;
       nextBtn.classList.add("hidden");
@@ -819,6 +1094,7 @@
       expBox.classList.remove("hidden");
       renderQuestionExplanation(qState);
     }
+    renderExamSheet();
   }
 
   function toggleQuizOption(origKey, isMulti) {
@@ -833,11 +1109,16 @@
     } else {
       qState.selectedOrigKeys = [origKey];
     }
+    persistQuizSession();
     renderCurrentQuestion();
   }
 
   function submitCurrentAnswer() {
     if (!quizSession) return;
+    if (quizSession.mode === "exam") {
+      nextQuizQuestion();
+      return;
+    }
     const qState = quizSession.questions[quizSession.index];
     if (qState.submitted || qState.selectedOrigKeys.length === 0) return;
 
@@ -847,6 +1128,7 @@
     qState.submitted = true;
 
     recordOutcome(qState.item.id, qState.isCorrect ? "correct" : "wrong");
+    persistQuizSession();
     renderCurrentQuestion();
   }
 
@@ -878,6 +1160,18 @@
         banner.textContent = `多选未全对${diag}，正确答案应为：${displayAnswers}（已归入「薄弱」高频复测队列）`;
       } else {
         banner.textContent = `回答有误，正确答案应为：${displayAnswers}（已自动标为「薄弱」加入高频复测队列）`;
+      }
+    }
+
+    const cautionWrap = document.getElementById("expCautionWrap");
+    const cautionText = document.getElementById("expCautionText");
+    if (cautionWrap && cautionText) {
+      if (q.caution) {
+        cautionWrap.classList.remove("hidden");
+        cautionText.textContent = q.caution;
+      } else {
+        cautionWrap.classList.add("hidden");
+        cautionText.textContent = "";
       }
     }
 
@@ -928,6 +1222,7 @@
   function prevQuizQuestion() {
     if (!quizSession || quizSession.index <= 0) return;
     quizSession.index -= 1;
+    persistQuizSession();
     renderCurrentQuestion();
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -936,29 +1231,38 @@
     if (!quizSession) return;
     if (quizSession.index < quizSession.questions.length - 1) {
       quizSession.index += 1;
+      persistQuizSession();
       renderCurrentQuestion();
       window.scrollTo({ top: 0, behavior: "smooth" });
+    } else if (quizSession.mode === "exam") {
+      gradeAndSubmitExam({ force: false });
     } else {
+      quizSession.finished = true;
+      clearSavedQuizSession();
       showQuizSummary();
     }
   }
 
   function showQuizSummary() {
+    stopExamTimer();
     const qs = quizSession.questions;
     const total = qs.length;
     const answered = qs.filter((q) => q.submitted);
     const rightCount = answered.filter((q) => q.isCorrect).length;
     const wrongList = answered.filter((q) => !q.isCorrect);
     const rate = answered.length ? Math.round((rightCount / answered.length) * 100) : 0;
+    const isExam = quizSession.mode === "exam";
+    const usedSec = isExam && quizSession.totalSec > 0 ? Math.max(1, quizSession.totalSec - (quizSession.remainingSec || 0)) : 0;
 
     document.getElementById("quizArena").classList.add("hidden");
     document.getElementById("quizSummary").classList.remove("hidden");
 
     document.getElementById("summaryScoreRing").textContent = `${rate}%`;
-    document.getElementById("summaryTitle").textContent =
-      rate >= 85 ? "掌握很扎实！" : rate >= 60 ? "有进步，重点复盘易混概念与计算公式" : "暴露出薄弱点了，正好趁热攻破";
+    document.getElementById("summaryTitle").textContent = isExam
+      ? (rate >= 85 ? "模拟考高分通关！" : rate >= 60 ? "模拟考及格，重点补齐下方薄弱专题" : "摸底暴露出薄弱点，趁热逐一击破")
+      : (rate >= 85 ? "掌握很扎实！" : rate >= 60 ? "有进步，重点复盘易混概念与计算公式" : "暴露出薄弱点了，正好趁热攻破");
     document.getElementById("summarySubtitle").textContent =
-      `本次完成 ${answered.length} / ${total} 题，答对 ${rightCount} 题，答错 ${wrongList.length} 题。`;
+      `本次完成 ${answered.length} / ${total} 题，答对 ${rightCount} 题，答错 ${wrongList.length} 题${usedSec ? ` · 用时 ${formatMMSS(usedSec)}` : ""}。`;
 
     document.getElementById("summaryStats").innerHTML = `
       <div class="stat-card"><div class="stat-label">答对题数</div><div class="stat-value is-green">${rightCount}</div></div>
@@ -966,9 +1270,36 @@
       <div class="stat-card"><div class="stat-label">本次正确率</div><div class="stat-value is-accent">${rate}%</div></div>
     `;
 
+    // 分专题得分率诊断
+    const diagEl = document.getElementById("summaryChapterDiag");
+    if (diagEl) {
+      const chStat = new Map();
+      answered.forEach((qState) => {
+        const ch = qState.item.chapter || "未分类";
+        if (!chStat.has(ch)) chStat.set(ch, { total: 0, right: 0 });
+        const s = chStat.get(ch);
+        s.total += 1;
+        if (qState.isCorrect) s.right += 1;
+      });
+      if (chStat.size > 1) {
+        diagEl.classList.remove("hidden");
+        const rows = Array.from(chStat.entries())
+          .map(([ch, s]) => {
+            const p = Math.round((s.right / s.total) * 100);
+            const cls = p >= 85 ? "is-good" : p >= 60 ? "is-mid" : "is-low";
+            return `<div class="diag-row"><span>${escapeHtml(ch)}</span><span class="diag-rate ${cls}">${s.right}/${s.total} (${p}%)</span></div>`;
+          })
+          .join("");
+        diagEl.innerHTML = `<h4>各专题得分率诊断</h4>${rows}`;
+      } else {
+        diagEl.classList.add("hidden");
+        diagEl.innerHTML = "";
+      }
+    }
+
     const retryBtn = document.getElementById("btnRetryWrong");
     retryBtn.classList.toggle("hidden", wrongList.length === 0);
-    retryBtn.onclick = () => startQuizSession(wrongList.map((w) => w.item));
+    retryBtn.onclick = () => startQuizSession(wrongList.map((w) => w.item), { mode: "practice", label: "错题重做" });
 
     document.getElementById("summaryReviewList").innerHTML = answered
       .map((qState, idx) => {
@@ -976,6 +1307,11 @@
         const ansSet = new Set(q.answer || []);
         const ansTexts = q.options
           .filter((o) => ansSet.has(o.key))
+          .map((o) => `${o.key}. ${o.text}`)
+          .join("；");
+        const mySet = new Set(qState.selectedOrigKeys || []);
+        const myTexts = q.options
+          .filter((o) => mySet.has(o.key))
           .map((o) => `${o.key}. ${o.text}`)
           .join("；");
         const starred = isStarred(q.id);
@@ -986,6 +1322,7 @@
                 <span class="pill ${qState.isCorrect ? "badge-green" : "badge-red"}">${qState.isCorrect ? "答对" : "答错"}</span>
                 <span class="pill ${q.subtype === "multiple" ? "pill-multi" : (q.subtype === "case" ? "pill-teal" : "pill-outline")}">${subtypeLabel(q.subtype || "single")}</span>
                 <span class="pill pill-muted">${escapeHtml(q.chapter)}</span>
+                ${q.caution ? `<span class="pill pill-caution">⚠ 原卷瑕疵</span>` : ""}
               </div>
               <button type="button" class="btn btn-outline btn-sm btn-star${starred ? " is-starred" : ""}" data-summary-star="${escapeHtml(q.id)}">
                 <span class="star-icon" aria-hidden="true">${starred ? "★" : "☆"}</span>
@@ -993,7 +1330,9 @@
               </button>
             </div>
             <div style="font-weight:600;margin-bottom:4px">${idx + 1}. ${escapeHtml(q.stem)}</div>
+            ${!qState.isCorrect ? `<div class="small" style="color:var(--red);margin-bottom:2px">你的作答：${escapeHtml(myTexts || "未作答")}</div>` : ""}
             <div class="small muted">正确答案：${escapeHtml(ansTexts)}</div>
+            ${!qState.isCorrect && q.analysis ? `<div class="small" style="margin-top:5px;color:var(--text-secondary)"><strong>解析：</strong>${escapeHtml(q.analysis)}</div>` : ""}
           </div>
         `;
       })
@@ -1011,11 +1350,13 @@
   }
 
   function resetQuizToSetup() {
+    stopExamTimer();
     quizSession = null;
     document.getElementById("quizArena").classList.add("hidden");
     document.getElementById("quizSummary").classList.add("hidden");
     document.getElementById("quizSetupPanel").classList.remove("hidden");
     updateQuizMatchPreview();
+    renderResumeBanners();
   }
 
   // ==================== 视图 3：易混概念与公式横向对比卡 ====================
@@ -1202,52 +1543,40 @@
     "₂": "2", "₃": "3", "₅": "5", "₀": "0"
   };
 
+  // 严格真同义与中英简称映射表（禁止塞入通用日常词，避免搜索雪崩污染）
   const PREVENTIVE_SYNONYM_GROUPS = [
-    ["ear", "平均需要量", "50%", "dris", "膳食营养素参考摄入量"],
-    ["rni", "推荐摄入量", "97%", "98%", "2%~3%", "dris"],
-    ["ai", "适宜摄入量", "dris"],
-    ["ul", "可耐受最高摄入量", "最高摄入量", "dris"],
-    ["rr", "相对危险度", "队列研究", "归因危险度", "ar"],
-    ["or", "比值比", "优势比", "病例对照研究", "配对病例对照"],
-    ["发病率", "患病率", "病程", "p=i×d", "续发率", "病死率"],
-    ["三间分布", "时间分布", "地区分布", "人群分布", "移民流行病学"],
-    ["短期波动", "暴发", "季节性", "周期性", "长期变异", "出血热"],
-    ["现况研究", "横断面研究", "患病率研究", "普查", "抽样调查", "生态学研究"],
-    ["分层抽样", "整群抽样", "系统抽样", "单纯随机抽样", "抽样误差"],
-    ["选择偏倚", "入院率偏倚", "berkson", "信息偏倚", "回忆偏倚", "混杂偏倚", "双盲"],
-    ["筛检", "诊断试验", "灵敏度", "特异度", "真阳性率", "真阴性率", "约登指数", "串联", "并联"],
-    ["潜伏期", "留验", "检疫", "医学观察", "暴发调查", "核实诊断", "哨点监测"],
-    ["三级预防", "一级预防", "二级预防", "三级预防", "筛查", "病因预防", "三早", "就业前体检"],
-    ["健康促进", "增权", "赋权", "倡导", "协调", "健康教育"],
-    ["健康信念模式", "hbm", "知信行", "kap", "社会认知理论", "sct", "创新扩散", "社区组织", "阶段变化"],
-    ["5a", "5r", "mpower", "戒烟", "控烟", "被动吸烟", "二手烟", "rewards"],
-    ["临床预防服务", "慢性病", "共同危险因素", "不健康生活方式"],
-    ["原生环境", "次生环境", "环境因素", "物理因素", "化学因素", "生物因素", "社会因素"],
-    ["迁移", "生物转化", "生物放大", "食物链", "ddt", "ddd", "主导风向", "风速"],
-    ["pm2.5", "细颗粒物", "二次污染物", "臭氧", "o3", "煤烟型烟雾", "光化学烟雾", "温室效应", "臭氧层破坏"],
-    ["富营养化", "水华", "赤潮", "介水传染病", "甲醛", "室内空气污染"],
-    ["健康效应谱", "金字塔", "生理负荷增加", "生理代偿", "剂量-反应", "协同作用", "联合作用"],
-    ["生物地球化学性疾病", "地方病", "碘缺乏病", "idd", "地方性甲状腺肿", "克汀病", "食盐加碘"],
-    ["地方性氟中毒", "氟斑牙", "氟骨症", "燃煤污染型", "恒牙", "饮水氟"],
-    ["蛋白质", "理想蛋白", "鸡蛋", "互补作用", "谷类", "豆类", "4kcal"],
-    ["脂肪酸", "必需脂肪酸", "亚油酸", "亚麻酸", "epa", "dha", "鱼油", "9kcal"],
-    ["膳食纤维", "短链脂肪酸", "碳水化合物", "基础代谢", "营养配餐", "膳食宝塔", "饮水", "食盐"],
-    ["身体活动", "met", "有氧运动", "举重", "6000步"],
-    ["维生素a", "胡萝卜素", "暗适应", "夜盲", "致畸"],
-    ["维生素d", "佝偻病", "骨质软化症", "钙", "抽筋"],
-    ["维生素b1", "硫胺素", "脚气病", "维生素b2", "核黄素", "口角", "脂溢性皮炎", "怕光"],
-    ["维生素c", "坏血病", "叶酸", "神经管畸形"],
-    ["铁", "缺铁性贫血", "肝脏制品", "植酸盐", "草酸盐", "锌", "异食癖", "味觉减退"],
-    ["食物中毒", "亚硝酸盐", "肠源性青紫症", "亚甲蓝", "美蓝", "河豚", "毒蕈", "蘑菇", "阿托品"],
-    ["职业病", "生产工艺", "劳动过程", "生产环境", "15日", "24小时"],
-    ["铅中毒", "骨骼", "肾脏", "ep", "zpp", "alad", "亚铁螯合酶", "依地酸二钠钙", "易兴奋症", "汞中毒"],
-    ["高温", "中暑", "热射病", "热痉挛", "热衰竭", "体温调节", "水电解质"],
-    ["噪声", "听觉适应", "听觉疲劳", "噪声聋", "高频听损", "10~15db", "15~30db"],
-    ["矽肺", "矽结节", "肺结核", "粉尘", "分散度"],
-    ["儿少卫生", "可塑性", "赶上生长", "中小学生", "视力筛查", "生殖健康"],
-    ["医疗保险", "城乡居民", "drgs", "按病种付费", "卫生系统反应性", "医院安全管理"],
-    ["突发公共卫生事件", "特别重大", "重大", "较大", "一般"],
-    ["高频复考", "跨卷复考", "重复考查"]
+    ["dris", "膳食营养素参考摄入量"],
+    ["ear", "平均需要量"],
+    ["rni", "推荐摄入量"],
+    ["ai", "适宜摄入量"],
+    ["ul", "可耐受最高摄入量"],
+    ["rr", "相对危险度"],
+    ["ar", "归因危险度"],
+    ["or", "比值比", "优势比"],
+    ["现况研究", "横断面研究", "患病率研究"],
+    ["berkson", "入院率偏倚"],
+    ["灵敏度", "真阳性率"],
+    ["特异度", "真阴性率"],
+    ["增权", "赋权"],
+    ["hbm", "健康信念模式"],
+    ["kap", "知-信-行", "知信行"],
+    ["sct", "社会认知理论"],
+    ["被动吸烟", "二手烟"],
+    ["pm2.5", "细颗粒物"],
+    ["o3", "臭氧"],
+    ["idd", "碘缺乏病"],
+    ["地方性克汀病", "克汀病", "呆小病"],
+    ["维生素b1", "硫胺素"],
+    ["维生素b2", "核黄素"],
+    ["维生素c", "抗坏血酸"],
+    ["肠源性青紫症", "亚硝酸盐中毒"],
+    ["美蓝", "亚甲蓝"],
+    ["毒蕈", "野蘑菇"],
+    ["alad", "ala脱水酶", "δ-氨基γ酮戊酸脱水酶"],
+    ["依地酸二钠钙", "cana2-edta"],
+    ["drgs", "按病种付费"],
+    ["高频复考", "跨卷复考"],
+    ["原卷瑕疵", "原雨课堂"]
   ];
 
   function normalizeSearchText(str) {
@@ -1266,9 +1595,7 @@
     PREVENTIVE_SYNONYM_GROUPS.forEach((group) => {
       const hit = group.some((g) => {
         const ng = normalizeSearchText(g);
-        if (ng === norm || ng.replace(/[-_]/g, "") === compact) return true;
-        if (norm.length >= 2 && /[\u4e00-\u9fa5]/.test(norm) && (ng.includes(norm) || norm.includes(ng))) return true;
-        return false;
+        return ng === norm || ng.replace(/[-_]/g, "") === compact;
       });
       if (hit) {
         group.forEach((g) => set.add(normalizeSearchText(g)));
@@ -1291,6 +1618,7 @@
       { label: "标签", text: (item.tags || []).join(" "), weight: 80, inTitle: false },
       { label: "正确答案", text: correctOpts, weight: 70, inTitle: false },
       { label: "来源", text: item.source || "", weight: 62, inTitle: false },
+      { label: "原卷瑕疵", text: item.caution ? ("原卷瑕疵 " + item.caution) : "", weight: 64, inTitle: false },
       { label: "笔记", text: [prog.note, ...(prog.mistakeTags || [])].filter(Boolean).join(" "), weight: 58, inTitle: false },
       { label: "解析", text: item.analysis || "", weight: 46, inTitle: false },
       { label: "易混辨析", text: item.comparison || "", weight: 42, inTitle: false },
@@ -1572,6 +1900,7 @@
           : "";
 
         const detailHtml = `
+          ${item.caution ? `<div class="caution-callout" style="margin:4px 0 8px"><strong>⚠ 原卷瑕疵提示：</strong>${escapeHtml(item.caution)}</div>` : ""}
           ${optionsPreviewHtml}
           <div><strong>正确答案：</strong><span style="color:var(--green);font-weight:700">${escapeHtml((item.answer || []).join("、"))}</span></div>
           <div><strong>核心解析：</strong>${highlightText(item.analysis, terms)}</div>
@@ -1593,6 +1922,7 @@
                 <span class="pill ${isMulti ? "pill-multi" : "pill-teal"}">${subtypeLabel(item.subtype || "single")}</span>
                 <span class="pill pill-muted">${escapeHtml(item.chapter || "未分类")}</span>
                 <span class="status-dot-label status-${p.status}">${statusLabel(p.status)}</span>
+                ${item.caution ? `<span class="pill pill-caution" title="${escapeHtml(item.caution)}">⚠ 原卷瑕疵</span>` : ""}
                 ${item.source ? `<span class="tag-chip">${escapeHtml(item.source)}</span>` : ""}
                 ${starred ? `<span class="tag-chip" style="color:var(--amber);border-color:color-mix(in srgb, var(--amber) 45%, transparent);background:var(--amber-soft)">★ 已收藏</span>` : ""}
                 ${(p.mistakeTags || []).map((mt) => `<span class="tag-chip" style="color:var(--red);border-color:var(--red-soft)">${escapeHtml(mt)}</span>`).join("")}
@@ -2243,6 +2573,68 @@
     ["quizScope", "quizChapter", "quizSubtype", "quizLimit"].forEach((id) => {
       document.getElementById(id).addEventListener("change", updateQuizMatchPreview);
     });
+    const examModeCheck = document.getElementById("quizExamMode");
+    const examDurWrap = document.getElementById("examDurationWrap");
+    if (examModeCheck && examDurWrap) {
+      examModeCheck.addEventListener("change", () => {
+        examDurWrap.classList.toggle("hidden", !examModeCheck.checked);
+        const startBtn = document.getElementById("btnStartQuiz");
+        if (startBtn) startBtn.textContent = examModeCheck.checked ? "开始限时模拟考" : "开始自测";
+      });
+    }
+    const quickPacksEl = document.getElementById("quizQuickPacks");
+    if (quickPacksEl) {
+      quickPacksEl.querySelectorAll("[data-pack]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const pack = btn.dataset.pack;
+          const all = getAllItems();
+          let picked = [];
+          if (pack === "repeat") {
+            picked = smartSort(all.filter((it) => Array.isArray(it.tags) && it.tags.includes("高频复考")));
+          } else {
+            picked = all
+              .filter((it) => String(it.source || "").includes(pack))
+              .sort((a, b) => {
+                const getNum = (src) => {
+                  const re = new RegExp(pack + "\\s*第(\\d+)题");
+                  const m = String(src || "").match(re);
+                  return m ? parseInt(m[1], 10) : 999;
+                };
+                return getNum(a.source) - getNum(b.source);
+              });
+          }
+          if (picked.length === 0) {
+            showToast(`当前未解锁完整题库或该套卷暂无可用题目（${pack}）`);
+            return;
+          }
+          startQuizSession(picked, { label: btn.textContent.trim() });
+          showToast(`已载入「${btn.textContent.trim()}」共 ${picked.length} 题`);
+        });
+      });
+    }
+    const printContrastBtn = document.getElementById("btnPrintContrast");
+    if (printContrastBtn) {
+      printContrastBtn.addEventListener("click", () => {
+        ccState.mode = "sheet";
+        document.querySelectorAll("[data-cc-mode]").forEach((b) => b.classList.toggle("active", b.dataset.ccMode === "sheet"));
+        renderContrastView();
+        setTimeout(() => window.print(), 120);
+      });
+    }
+    const flagBtn = document.getElementById("btnFlagQuestion");
+    if (flagBtn) {
+      flagBtn.addEventListener("click", () => {
+        if (!quizSession || quizSession.mode !== "exam") return;
+        const qs = quizSession.questions[quizSession.index];
+        qs.flagged = !qs.flagged;
+        persistQuizSession();
+        renderCurrentQuestion();
+      });
+    }
+    const submitExamBtn = document.getElementById("btnSubmitExamNow");
+    if (submitExamBtn) {
+      submitExamBtn.addEventListener("click", () => gradeAndSubmitExam({ force: false }));
+    }
     document.getElementById("btnStartQuiz").addEventListener("click", () => startQuizSession());
     document.getElementById("btnPrevQuestion").addEventListener("click", prevQuizQuestion);
     document.getElementById("btnSubmitAnswer").addEventListener("click", submitCurrentAnswer);
@@ -2254,14 +2646,51 @@
       renderCurrentQuestion();
     });
     document.getElementById("btnQuitQuiz").addEventListener("click", () => {
-      if (quizSession && quizSession.questions.some((q) => q.submitted)) showQuizSummary();
-      else resetQuizToSetup();
+      if (quizSession && quizSession.mode === "exam") {
+        if (confirm("退出模拟考？点击「确定」直接退出（可选择是否立即交卷）")) {
+          clearSavedQuizSession();
+          resetQuizToSetup();
+        }
+        return;
+      }
+      if (quizSession && quizSession.questions.some((q) => q.submitted)) {
+        quizSession.finished = true;
+        clearSavedQuizSession();
+        showQuizSummary();
+      } else {
+        clearSavedQuizSession();
+        resetQuizToSetup();
+      }
     });
     document.getElementById("btnBackToQuizSetup").addEventListener("click", resetQuizToSetup);
     document.getElementById("btnSummaryToHome").addEventListener("click", () => {
       resetQuizToSetup();
       switchView("dashboard");
     });
+
+    // 手机端答题卡片左右滑动切题（防与垂直滚动误触）
+    const qCardEl = document.getElementById("questionCard");
+    if (qCardEl) {
+      let sx = 0;
+      let sy = 0;
+      qCardEl.addEventListener("touchstart", (e) => {
+        if (!e.touches || e.touches.length !== 1) return;
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+      }, { passive: true });
+      qCardEl.addEventListener("touchend", (e) => {
+        if (!quizSession || !e.changedTouches || e.changedTouches.length !== 1) return;
+        const dx = e.changedTouches[0].clientX - sx;
+        const dy = e.changedTouches[0].clientY - sy;
+        if (Math.abs(dx) < 68 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+        if (dx > 0 && quizSession.index > 0) {
+          prevQuizQuestion();
+        } else if (dx < 0) {
+          const cur = quizSession.questions[quizSession.index];
+          if (quizSession.mode === "exam" || cur.submitted) nextQuizQuestion();
+        }
+      }, { passive: true });
+    }
 
     let searchDebounce = null;
     document.getElementById("bankSearch").addEventListener("input", () => {
@@ -2413,12 +2842,13 @@
           }
         } else if (e.key === "Enter") {
           e.preventDefault();
-          if (!qState.submitted && qState.selectedOrigKeys.length > 0) submitCurrentAnswer();
+          if (quizSession.mode === "exam") nextQuizQuestion();
+          else if (!qState.submitted && qState.selectedOrigKeys.length > 0) submitCurrentAnswer();
           else if (qState.submitted) nextQuizQuestion();
         } else if (e.key === "ArrowLeft") {
           e.preventDefault();
           prevQuizQuestion();
-        } else if (e.key === "ArrowRight" && qState.submitted) {
+        } else if (e.key === "ArrowRight" && (quizSession.mode === "exam" || qState.submitted)) {
           e.preventDefault();
           nextQuizQuestion();
         } else if (e.key === "s" || e.key === "S") {
@@ -2463,6 +2893,7 @@
     populateContrastCategories();
     bindEvents();
     renderDashboard();
+    renderResumeBanners();
     updateQuizMatchPreview();
     updateCloudIndicator();
     if (state.cloudSync && state.cloudSync.key && state.cloudSync.auto) {
