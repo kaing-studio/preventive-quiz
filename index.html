@@ -11,8 +11,8 @@
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
   <link rel="apple-touch-icon" href="assets/icon.svg" />
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="assets/styles.css?v=mxzszy5a" />
-  <link rel="stylesheet" href="assets/gate.css?v=mxzszy5a" />
+  <link rel="stylesheet" href="assets/styles.css?v=mxzzn46p" />
+  <link rel="stylesheet" href="assets/gate.css?v=mxzzn46p" />
 </head>
 <body>
   <header class="topbar">
@@ -104,8 +104,8 @@
         <article class="mode-card" data-launch="contrast">
           <div class="mode-badge badge-green">横向排坑</div>
           <h4>易混概念与公式对比卡</h4>
-          <p>20 组高频易混公式、指标与临床鉴别横向对照，支持翻转自测、考前速查与一键刷关联原题。</p>
-          <div class="mode-meta" id="metaContrastCount">20 组易混对比</div>
+          <p>22 组高频易混公式、指标与职业中毒鉴别横向对照，支持翻转自测、考前速查与一键刷关联原题。</p>
+          <div class="mode-meta" id="metaContrastCount">22 组易混对比</div>
         </article>
 
         <article class="mode-card" data-launch="random">
@@ -134,7 +134,7 @@
       <div class="panel quiz-setup" id="quizSetupPanel">
         <div class="section-head compact">
           <h3>选择题自测配置</h3>
-          <span class="muted small">覆盖预防医学 7 大核心专题（六次阶段测试全量智能去重 · 242 题）</span>
+          <span class="muted small">覆盖预防医学 7 大核心专题（六次阶段测试 + 考前补充题库 · 306 题）</span>
         </div>
         <div class="setup-grid">
           <label class="field">
@@ -158,7 +158,7 @@
           <label class="field">
             <span>题型筛选</span>
             <select id="quizSubtype">
-              <option value="ALL">全部题型（单选 + 病例/计算）</option>
+              <option value="ALL">全部题型（单选 + 病例/计算 + 多选）</option>
               <option value="single">仅常规单选题</option>
               <option value="case">仅病例/计算应用题</option>
               <option value="multiple">仅多选题</option>
@@ -205,6 +205,7 @@
           <button type="button" class="pack-chip" data-pack="阶段测试四">测试四 · 促健职卫 (50)</button>
           <button type="button" class="pack-chip" data-pack="阶段测试五">测试五 · 慢病医保 (50)</button>
           <button type="button" class="pack-chip" data-pack="阶段测试六">测试六 · 综合复习 (50)</button>
+          <button type="button" class="pack-chip" data-pack="考前补充题库">补充卷 · 职卫环卫营养 (64)</button>
         </div>
 
         <div class="setup-footer">
@@ -419,14 +420,14 @@
 
       <!-- 考前平铺总览表 -->
       <div class="print-sheet-header">
-        <h2>预防医学 · 高频易混概念与公式考前速查总览（20 组）</h2>
-        <p>覆盖流行病学、健康促进、环境卫生、地方病、营养与食品安全、职业卫生与卫生管理核心考点</p>
+        <h2>预防医学 · 高频易混概念与公式考前速查总览（22 组）</h2>
+        <p>覆盖流行病学、健康促进、环境卫生、地方病、营养与食品安全、职业卫生与中毒、卫生管理核心考点</p>
       </div>
       <div class="contrast-sheet-list hidden" id="ccSheetList"></div>
 
       <div class="empty-state hidden" id="ccEmpty">
         <h3>当前筛选下没有易混对比卡</h3>
-        <p class="muted">可以切换为「全部对比卡」查看全部 20 组预防医学高频概念与公式对照。</p>
+        <p class="muted">可以切换为「全部对比卡」查看全部 22 组预防医学高频概念与公式对照。</p>
       </div>
     </section>
 
@@ -436,7 +437,7 @@
         <div class="bank-filters">
           <div class="search-box">
             <span class="search-icon" aria-hidden="true">⌕</span>
-            <input type="search" id="bankSearch" placeholder="支持简称与测试号，如：EAR / OR / 串联 / 5A / 铅中毒 / 高频复考 / 阶段测试三..." autocomplete="off" />
+            <input type="search" id="bankSearch" placeholder="支持简称与测试号，如：EAR / OR / H2S / 苯中毒 / 铅中毒 / 高频复考 / 考前补充..." autocomplete="off" />
             <button type="button" class="search-clear hidden" id="btnClearSearch" aria-label="清空搜索">✕</button>
           </div>
           <select id="bankChapterFilter">
@@ -610,8 +611,8 @@
   <!-- 轻提示 Toast -->
   <div class="toast hidden" id="toast"></div>
 
-  <script src="data/bank.demo.js?v=mxzszy5a"></script>
-  <script>window.__KAING_GATE_CONFIG = {"subjectId":"preventive","subjectName":"预防医学错题集","repoSlug":"preventive-quiz","bankVar":"PREVENTIVE_BANK","vaultUrl":"data/vault.json","vaultGzUrl":"data/vault.gz.mxzszy5a.json","vaultGzLatestUrl":"data/vault.gz.json","vaultPlainKb":450.4,"vaultGzKb":147,"appUrl":"assets/app.js","vaultRev":"mxzszy5a","demoStats":{"items":15,"choice":15,"flashcard":0,"contrastCards":3},"fullStats":{"items":242,"choice":242,"flashcard":0,"contrastCards":20},"contactTip":"如需获取「六科打包通票」或单科激活码，请联系 VX:k15779829635——Kaing-STUDIO（六科同站输入一次即可全科自动解锁）。"};</script>
-  <script src="assets/gate.js?v=mxzszy5a"></script>
+  <script src="data/bank.demo.js?v=mxzzn46p"></script>
+  <script>window.__KAING_GATE_CONFIG = {"subjectId":"preventive","subjectName":"预防医学错题集","repoSlug":"preventive-quiz","bankVar":"PREVENTIVE_BANK","vaultUrl":"data/vault.json","vaultGzUrl":"data/vault.gz.mxzzn46p.json","vaultGzLatestUrl":"data/vault.gz.json","vaultPlainKb":548.5,"vaultGzKb":175.5,"appUrl":"assets/app.js","vaultRev":"mxzzn46p","demoStats":{"items":15,"choice":15,"flashcard":0,"contrastCards":3},"fullStats":{"items":306,"choice":306,"flashcard":0,"contrastCards":22},"contactTip":"如需获取「六科打包通票」或单科激活码，请联系 VX:k15779829635——Kaing-STUDIO（六科同站输入一次即可全科自动解锁）。"};</script>
+  <script src="assets/gate.js?v=mxzzn46p"></script>
 </body>
 </html>
